@@ -1,0 +1,98 @@
+name: 'Hilvanor AI PR Check (QA & Security + SARIF)'
+author: 'Quality Vanguard'
+description: '3 read-only AI auditors (tests, contract, security) + deterministic secret guard + SARIF 2.1.0 for every Pull Request.'
+
+branding:
+  icon: 'shield'
+  color: 'orange'
+
+inputs:
+  qv-license-key:
+    description: 'Your Hilvanor license key (get a free 3-day trial at https://hilvanor.qualityvanguard.dev/#planes).'
+    required: true
+  llm-api-key:
+    description: 'Your BYOK AI provider API key (Gemini, Anthropic, or OpenAI). Encrypted in transit and never stored.'
+    required: true
+  llm-provider:
+    description: 'AI provider to use: gemini, anthropic, or openai.'
+    required: false
+    default: 'gemini'
+  lang:
+    description: 'Output language for findings and PR comment: en, es, or pt.'
+    required: false
+    default: 'en'
+  base-ref:
+    description: 'Base Git ref to diff against (defaults to origin/<pr-base-ref> or HEAD~1).'
+    required: false
+    default: ''
+  mcp-url:
+    description: 'Hilvanor Remote MCP endpoint URL.'
+    required: false
+    default: 'https://mcp.qualityvanguard.dev/mcp'
+  comment-pr:
+    description: 'Post or update the verdict comment on the Pull Request (true/false).'
+    required: false
+    default: 'true'
+  upload-sarif:
+    description: 'Upload SARIF 2.1.0 findings to GitHub Code Scanning (true/false).'
+    required: false
+    default: 'true'
+  fail-on-block:
+    description: 'Fail the workflow step when critical/high findings block merge (true/false).'
+    required: false
+    default: 'true'
+  github-token:
+    description: 'GitHub token used to comment on the Pull Request.'
+    required: false
+    default: '${{ github.token }}'
+
+outputs:
+  approved:
+    description: 'Whether the PR passed all Hilvanor read-only auditors (true/false).'
+    value: ${{ steps.audit.outputs.approved }}
+  markdown-file:
+    description: 'Path to the generated Markdown verdict report.'
+    value: ${{ steps.audit.outputs.markdown-file }}
+  sarif-file:
+    description: 'Path to the generated SARIF 2.1.0 file (if findings/report generated).'
+    value: ${{ steps.audit.outputs.sarif-file }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Run Hilvanor Read-Only PR Auditors
+      id: audit
+      shell: bash
+      env:
+        QV_LICENSE_KEY: ${{ inputs.qv-license-key }}
+        LLM_API_KEY: ${{ inputs.llm-api-key }}
+        LLM_PROVIDER: ${{ inputs.llm-provider }}
+        HV_LANG: ${{ inputs.lang }}
+        BASE_REF: ${{ inputs.base-ref }}
+        GITHUB_BASE_REF: ${{ github.base_ref }}
+        MCP_URL: ${{ inputs.mcp-url }}
+        FAIL_ON_BLOCK: ${{ inputs.fail-on-block }}
+      run: node "${{ github.action_path }}/src/run.mjs"
+
+    - name: Comment PR with Hilvanor Verdict
+      if: always() && inputs.comment-pr == 'true' && github.event.pull_request.number != '' && hashFiles('hilvanor-pr.md') != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        REPO: ${{ github.repository }}
+      run: |
+        COMMENT_ID=$(gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" --paginate --jq '.[] | select(.body | contains("<!-- hilvanor-pr-check -->")) | .id' | head -n 1 || true)
+        if [ -n "$COMMENT_ID" ]; then
+          gh api --method PATCH "repos/${REPO}/issues/comments/${COMMENT_ID}" -F body=@hilvanor-pr.md >/dev/null
+        else
+          gh pr comment "${PR_NUMBER}" --body-file hilvanor-pr.md
+        fi
+
+    - name: Upload SARIF 2.1.0 to GitHub Code Scanning
+      if: always() && inputs.upload-sarif == 'true' && hashFiles('hilvanor.sarif') != ''
+      continue-on-error: true
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: hilvanor.sarif
+        category: hilvanor-pr-check
